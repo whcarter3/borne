@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS games (
     seen_sync INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS games_platform ON games(platform_slug, sort_key);
+CREATE INDEX IF NOT EXISTS games_platform_id ON games(platform_id);
 CREATE TABLE IF NOT EXISTS local_games (
     rom_id INTEGER PRIMARY KEY,
     dir TEXT NOT NULL,
@@ -1507,6 +1508,17 @@ mod tests {
         assert_eq!(ids(), vec![2, 4]);
         std::fs::remove_file(&file).unwrap();
         assert_eq!(ids(), vec![1, 2, 4]);
+    }
+
+    /// The consoles' list counts each one's games: without an index that read every game twice a
+    /// console (45 s with 461 consoles and 30 000 games), everything else waiting meanwhile.
+    #[test]
+    fn a_console_s_games_are_counted_by_index() {
+        let db = Db::memory();
+        let c = db.r();
+        let mut st = c.prepare("EXPLAIN QUERY PLAN SELECT COUNT(*) FROM games g WHERE g.platform_id = 1").unwrap();
+        let plan: Vec<String> = st.query_map([], |r| r.get(3)).unwrap().filter_map(Result::ok).collect();
+        assert!(plan.iter().any(|p| p.contains("games_platform_id")), "{plan:?}");
     }
 
     #[test]
