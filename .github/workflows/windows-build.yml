@@ -1,0 +1,35 @@
+# A Windows package of a branch, to try it: pushed to "large-library", or started by hand.
+# The zip is in the run's page, under Artifacts. Unsigned.
+name: Windows build
+on:
+  push:
+    branches: [large-library]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: "6.9.3"
+          modules: "qtmultimedia qtwebsockets qtpdf qtquick3d qtshadertools qtquicktimeline"
+          cache: true
+      - run: scripts/package-windows.sh "$QT_ROOT_DIR" "$PWD/out-windows"
+      - run: scripts/smoke-test.sh "$PWD/out-windows/Borne/bin/borne.exe"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Borne-large-library-windows
+          path: out-windows/Borne
