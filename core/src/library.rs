@@ -373,8 +373,9 @@ pub fn version_json(g: &GameRow) -> Value {
 /// A version without its own cover or trailer borrows another version's (same game).
 pub fn fill_media(v: &mut Value, versions: &[GameRow]) {
     if v["cover_local"].is_null() {
-        if let Some(c) = versions.iter().find_map(|g| g.cover_local.clone()) {
-            v["cover_local"] = json!(c);
+        if let Some(g) = versions.iter().find(|g| g.cover_local.is_some()) {
+            v["cover_local"] = json!(g.cover_local);
+            v["cover_ar"] = json!(g.cover_ar);
         }
     }
     if v["video_remote"].is_null() {

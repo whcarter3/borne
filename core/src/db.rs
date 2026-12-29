@@ -182,7 +182,9 @@ const GROUP_SETTINGS: &[(&str, bool)] = &[
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let mut st = conn.prepare("SELECT name FROM pragma_table_info('games')")?;
     let cols: Vec<String> = st.query_map([], |r| r.get(0))?.filter_map(Result::ok).collect();
-    for (col, def) in [("languages", "TEXT"), ("revision", "TEXT"), ("group_key", "TEXT NOT NULL DEFAULT ''"), ("extra", "TEXT")] {
+    for (col, def) in
+        [("languages", "TEXT"), ("revision", "TEXT"), ("group_key", "TEXT NOT NULL DEFAULT ''"), ("extra", "TEXT"), ("cover_ar", "REAL")]
+    {
         if !cols.iter().any(|c| c == col) {
             conn.execute_batch(&format!("ALTER TABLE games ADD COLUMN {col} {def}"))?;
         }
@@ -240,6 +242,22 @@ pub fn iso_utc(t: i64) -> String {
 pub struct Db {
     w: Arc<Mutex<Connection>>,
     r: Arc<Mutex<Connection>>,
+}
+
+/// Which files are on the disk, each folder listed once: one listing instead of a question a file.
+#[derive(Default)]
+struct OnDisk {
+    folders: HashMap<std::path::PathBuf, std::collections::HashSet<std::ffi::OsString>>,
+}
+impl OnDisk {
+    fn has(&mut self, path: &Path) -> bool {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return false };
+        if !self.folders.contains_key(dir) {
+            let names = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
+            self.folders.insert(dir.to_path_buf(), names);
+        }
+        self.folders[dir].contains(name)
+    }
 }
 
 /// A word of the player RomM does not know yet (mine.rs).
@@ -307,6 +325,8 @@ pub struct GameRow {
     pub cover_remote: Option<String>,
     pub cover_local: Option<String>,
     pub cover_stamp: Option<String>,
+    /// The cover's width / height, read once when it is stored (never from its file for a listing).
+    pub cover_ar: Option<f64>,
     pub video_remote: Option<String>,
     pub updated_at: Option<String>,
     /// "remote" | "local" | "missing"
@@ -355,7 +375,7 @@ const GAME_SELECT: &str = "SELECT g.rom_id, g.platform_slug, g.platform_name, g.
     (SELECT total FROM downloads d WHERE d.rom_id = g.rom_id AND d.state NOT IN ('done','cancelled') ORDER BY d.id DESC LIMIT 1),
     (SELECT error FROM downloads d WHERE d.rom_id = g.rom_id AND d.state NOT IN ('done','cancelled') ORDER BY d.id DESC LIMIT 1),
     g.languages, g.revision, g.group_key, (SELECT 1 FROM linked_games k WHERE k.rom_id = g.rom_id),
-    json_extract(g.extra, '$.release')
+    json_extract(g.extra, '$.release'), g.cover_ar
     FROM games g LEFT JOIN local_games l ON l.rom_id = g.rom_id";
 
 fn game_from_row(r: &rusqlite::Row) -> rusqlite::Result<GameRow> {
@@ -377,6 +397,7 @@ fn game_from_row(r: &rusqlite::Row) -> rusqlite::Result<GameRow> {
         cover_remote: r.get(13)?,
         cover_local: r.get(14)?,
         cover_stamp: r.get(15)?,
+        cover_ar: r.get(30)?,
         video_remote: r.get(16)?,
         updated_at: r.get(17)?,
         local_state: match status.as_deref() {
@@ -493,6 +514,18 @@ impl Db {
             "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         );
+    }
+    /// The same value for many keys, in one transaction (one write to the disk, not one a key).
+    pub fn set_settings(&self, keys: &[String], value: &str) {
+        let mut c = self.c();
+        let Ok(tx) = c.transaction() else { return };
+        for key in keys {
+            let _ = tx.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            );
+        }
+        let _ = tx.commit();
     }
     pub fn delete_setting(&self, key: &str) {
         let _ = self.c().execute("DELETE FROM settings WHERE key = ?1", [key]);
@@ -722,12 +755,19 @@ impl Db {
     /// The games whose cover is not on disk, or is an older one (as `upsert_games` returns them):
     /// a download cut, Borne closed before the end of the first sync.
     pub fn covers_missing(&self) -> Vec<(i64, String, String)> {
-        let c = self.r();
-        let mut st = c.prepare("SELECT rom_id, cover_remote, cover_stamp, cover_local FROM games WHERE cover_remote IS NOT NULL").unwrap();
-        let rows: Vec<(i64, String, Option<String>, Option<String>)> =
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().filter_map(Result::ok).collect();
+        // The connection is given back before the disk is looked at: with tens of thousands of
+        // covers on a slow file system (Windows with an antivirus) that takes a minute, and the
+        // status, the library and everything else that reads waited for it.
+        let rows: Vec<(i64, String, Option<String>, Option<String>)> = {
+            let c = self.r();
+            let mut st =
+                c.prepare("SELECT rom_id, cover_remote, cover_stamp, cover_local FROM games WHERE cover_remote IS NOT NULL").unwrap();
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().filter_map(Result::ok).collect();
+            rows
+        };
+        let mut disk = OnDisk::default();
         rows.into_iter()
-            .filter(|(_, remote, stamp, local)| stamp.as_ref() != Some(remote) || !local.as_ref().is_some_and(|p| Path::new(p).exists()))
+            .filter(|(_, remote, stamp, local)| stamp.as_ref() != Some(remote) || !local.as_ref().is_some_and(|p| disk.has(Path::new(p))))
             .map(|(id, remote, _, _)| (id, remote.clone(), remote))
             .collect()
     }
@@ -806,8 +846,28 @@ impl Db {
         }
     }
 
-    pub fn set_cover(&self, rom_id: i64, local: &str, stamp: &str) {
-        let _ = self.c().execute("UPDATE games SET cover_local = ?2, cover_stamp = ?3 WHERE rom_id = ?1", params![rom_id, local, stamp]);
+    pub fn set_cover(&self, rom_id: i64, local: &str, stamp: &str, ratio: Option<f64>) {
+        let _ = self.c().execute(
+            "UPDATE games SET cover_local = ?2, cover_stamp = ?3, cover_ar = ?4 WHERE rom_id = ?1",
+            params![rom_id, local, stamp, ratio],
+        );
+    }
+
+    /// Covers stored before their proportions were kept: (rom id, file).
+    pub fn covers_without_ratio(&self) -> Vec<(i64, String)> {
+        let c = self.r();
+        let mut st = c.prepare("SELECT rom_id, cover_local FROM games WHERE cover_local IS NOT NULL AND cover_ar IS NULL").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().filter_map(Result::ok).collect()
+    }
+
+    /// Their proportions, many in one transaction. A file that cannot be read gets 0 (unknown).
+    pub fn set_cover_ratios(&self, ratios: &[(i64, f64)]) {
+        let mut c = self.c();
+        let Ok(tx) = c.transaction() else { return };
+        for (id, r) in ratios {
+            let _ = tx.execute("UPDATE games SET cover_ar = ?2 WHERE rom_id = ?1", params![id, r]);
+        }
+        let _ = tx.commit();
     }
 
     pub fn games(&self, platform: Option<&str>, query: Option<&str>, local_only: bool) -> Vec<GameRow> {
@@ -1441,8 +1501,8 @@ mod tests {
         db.upsert_games(&[game(1, Some("/a?ts=1")), game(2, Some("/b?ts=1")), game(3, None), game(4, Some("/d?ts=2"))], 1);
         let file = d.path().join("1.png");
         std::fs::write(&file, b"x").unwrap();
-        db.set_cover(1, &file.to_string_lossy(), "/a?ts=1");
-        db.set_cover(4, &file.to_string_lossy(), "/d?ts=1");
+        db.set_cover(1, &file.to_string_lossy(), "/a?ts=1", None);
+        db.set_cover(4, &file.to_string_lossy(), "/d?ts=1", None);
         let ids = || db.covers_missing().into_iter().map(|c| c.0).collect::<Vec<_>>();
         assert_eq!(ids(), vec![2, 4]);
         std::fs::remove_file(&file).unwrap();

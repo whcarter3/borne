@@ -460,6 +460,7 @@ pub fn merge_groups(app: &Shared) {
 
 /// Downloads missing or changed covers with 4 threads.
 fn fetch_covers(app: &Shared, client: &crate::romm::Client, covers: Vec<(i64, String, String)>) {
+    keep_ratios(app);
     if covers.is_empty() {
         return;
     }
@@ -494,7 +495,7 @@ fn fetch_covers(app: &Shared, client: &crate::romm::Client, covers: Vec<(i64, St
                 }
                 let tmp = path.with_extension("tmp");
                 if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-                    app.db.set_cover(rom_id, &path.to_string_lossy(), &stamp);
+                    app.db.set_cover(rom_id, &path.to_string_lossy(), &stamp, ratio_of(&bytes));
                 }
             }
             let left = {
@@ -503,7 +504,7 @@ fn fetch_covers(app: &Shared, client: &crate::romm::Client, covers: Vec<(i64, St
                 s.covers_pending
             };
             if left % 20 == 0 {
-                app.emit(serde_json::json!({ "type": "library" }));
+                app.library_changed();
                 emit_progress(&app);
             }
         }));
@@ -516,6 +517,36 @@ fn fetch_covers(app: &Shared, client: &crate::romm::Client, covers: Vec<(i64, St
         app.db.log("sync", &format!("{failed} cover(s) were not images and were skipped"));
     }
     app.emit(serde_json::json!({ "type": "library" }));
+}
+
+/// Width / height of an image (its header only).
+fn ratio_of(bytes: &[u8]) -> Option<f64> {
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+    Some(w as f64 / h.max(1) as f64)
+}
+
+/// The proportions of the covers stored before they were kept (`cover_ar`), read once, in the
+/// background.
+fn keep_ratios(app: &Shared) {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let todo = app.db.covers_without_ratio();
+        for some in todo.chunks(200) {
+            let read: Vec<(i64, f64)> = some
+                .iter()
+                .map(|(id, p)| (*id, image::image_dimensions(p).map(|(w, h)| w as f64 / h.max(1) as f64).unwrap_or(0.0)))
+                .collect();
+            app.db.set_cover_ratios(&read);
+        }
+        RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+        if !todo.is_empty() {
+            app.library_changed();
+        }
+    });
 }
 
 pub fn looks_like_image(b: &[u8]) -> bool {

@@ -74,6 +74,20 @@ impl App {
         self.hub.send(v.to_string());
     }
 
+    /// Pictures arriving by the thousand: the interface is told at most every fifteen seconds, not
+    /// every twenty covers (each time, it reads the whole library again). The end of the work tells
+    /// it once more (`emit`).
+    pub fn library_changed(&self) {
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+        drop(last);
+        self.emit(serde_json::json!({ "type": "library" }));
+    }
+
     pub fn server_url(&self) -> Option<String> {
         self.db.setting("romm_url")
     }

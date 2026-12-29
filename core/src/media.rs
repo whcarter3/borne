@@ -339,7 +339,7 @@ pub fn prefetch(app: &Shared, client: &crate::romm::Client) {
                 s.media_pending
             };
             if left % 25 == 0 {
-                app.emit(json!({ "type": "library" }));
+                app.library_changed();
                 app.emit(json!({ "type": "sync", "sync": app.sync.lock().unwrap_or_else(|e| e.into_inner()).clone() }));
             }
         }));

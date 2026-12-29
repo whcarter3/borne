@@ -1134,6 +1134,9 @@ fn refetch_fronts(app: &Shared, c: &Credentials) {
 /// side): cut once now,
 /// at startup.
 pub fn trim_stored_spines(app: &Shared) {
+    // Games without a spine are marked together: one write each, tens of thousands at the first
+    // start after a large sync, kept every other write waiting.
+    let mut without = vec![];
     for key in app.db.group_keys() {
         if app.db.setting(&format!("spine_trim2.{key}")).is_some() {
             continue;
@@ -1147,14 +1150,18 @@ pub fn trim_stored_spines(app: &Shared) {
                     }
                 }
             }
+            app.db.set_setting(&format!("spine_trim2.{key}"), "1");
+        } else {
+            without.push(format!("spine_trim2.{key}"));
         }
-        app.db.set_setting(&format!("spine_trim2.{key}"), "1");
     }
+    without.chunks(1000).for_each(|some| app.db.set_settings(some, "1"));
 }
 
 /// Fronts of CD cases stored before their hinge was cut this way: cut once now (see
 /// media::cut_hinge), at startup, with or without a ScreenScraper account.
 pub fn cut_stored_hinges(app: &Shared) {
+    let mut without = vec![];
     for key in app.db.group_keys() {
         // hinge_cut3: the hinge found by the band's black (media::cut_hinge), every stored front;
         // hinge_more1: those cut by it before its margin grew (2.5 % → 4.5 %) lose 2 % more.
@@ -1170,10 +1177,13 @@ pub fn cut_stored_hinges(app: &Shared) {
                     app.emit(json!({ "type": "media", "group_key": key }));
                 }
             }
+            app.db.set_setting(&format!("hinge_cut3.{key}"), "1");
+            app.db.set_setting(&format!("hinge_more1.{key}"), "1");
+        } else {
+            without.extend([format!("hinge_cut3.{key}"), format!("hinge_more1.{key}")]);
         }
-        app.db.set_setting(&format!("hinge_cut3.{key}"), "1");
-        app.db.set_setting(&format!("hinge_more1.{key}"), "1");
     }
+    without.chunks(1000).for_each(|some| app.db.set_settings(some, "1"));
 }
 
 /// Fronts of CD cases cut by the 4.5 % margin, a little too far into the band: their scan is
@@ -1345,7 +1355,7 @@ pub fn start(app: &Shared, again: bool) {
                             d
                         };
                         if done % 10 == 0 {
-                            app.emit(json!({ "type": "library" }));
+                            app.library_changed();
                         }
                     });
                 }

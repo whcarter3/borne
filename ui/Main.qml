@@ -630,7 +630,8 @@ Window {
             // pause (asked again a moment later).
             if (ready && libModel.count > 0 && !resetFocus && Date.now() - lastActivity < 900) { libReload.restart(); return }
             // Unavailable: said, and the (empty) library shown rather than a loading screen forever.
-            if (!list) { if (err) toasts.show(qsTr("Library unavailable: %1").arg(err), "error"); ready = true; return }
+            // Asked again a little later while there is nothing to show.
+            if (!list) { if (err) toasts.show(qsTr("Library unavailable: %1").arg(err), "error"); ready = true; if (!libModel.count) libRetry.restart(); return }
             const r = list.map(toRow)
             const idx = {}
             r.forEach((x, i) => idx[x.rom_id] = i)
@@ -657,7 +658,7 @@ Window {
             ready = true
             if (r.length) maybeAskConsoles()
             libRevision++
-        }, 60000, sentTag ? { "If-None-Match": sentTag } : null)
+        }, 300000, sentTag ? { "If-None-Match": sentTag } : null)
     }
     property string libEtag: ""
     // Startup time: the core is told of the first frame, then of the first frame with the library
@@ -667,6 +668,7 @@ Window {
         if (startupStage === 0 && apiBase) { startupStage = 1; api("POST", "/api/v1/ui/ready?stage=frame", null, function () {}) }
         else if (startupStage === 1 && (view === "library" ? ready : view !== "boot")) { startupStage = 2; api("POST", "/api/v1/ui/ready?stage=library", null, function () {}) }
     }
+    Timer { id: libRetry; interval: 5000; onTriggered: win.loadLibrary(false) }
     Timer { id: libReload; interval: 300; onTriggered: { win.loadPlatforms(); win.loadLibrary(false) } }
     // Images arriving while a game's page is open: the page refreshed once they settle.
     Timer { id: pageMediaReload; interval: 2500; onTriggered: if (win.page && win.overlay === "game") win.reloadGame() }
@@ -2722,12 +2724,17 @@ Window {
         property int notifiedBuild: 0
     }
 
+    // A core slow to answer at the start (a large library read from a slow disk) is asked again:
+    // the first screen never stays on its error once the core answers.
+    Timer { id: greetAgain; interval: 2000; onTriggered: win.greet() }
     Component.onCompleted: {
         if (typeof quitKey !== "undefined" && quitKey) quitKey.pressed.connect(win.quitKeyPressed)
         graphite.accent = consoleTint
-        if (!apiBase) return
+        if (apiBase) greet()
+    }
+    function greet() {
         api("GET", "/api/v1/hello", null, function (h, err) {
-            if (err || !h) { fatal = qsTr("Borne core unreachable (%1)").arg(err); return }
+            if (err || !h) { fatal = qsTr("Borne core unreachable (%1)").arg(err); greetAgain.restart(); return }
             if (h.api !== 1) { fatal = qsTr("Incompatible API version: core %1, UI 1").arg(h.api); return }
             coreVersion = h.core || ""
             // Safe mode: no video and no sound, the likeliest causes of repeated crashes.
@@ -2746,7 +2753,8 @@ Window {
             }
             // (Safe mode no longer turns the player's video and sound settings off for good.)
             refreshStatus(function (s) {
-                if (!s) { fatal = qsTr("Borne core unreachable"); return }
+                if (!s) { fatal = qsTr("Borne core unreachable"); greetAgain.restart(); return }
+                fatal = ""
                 if (!s.server_url && !prefs.welcomed) showWelcome()
                 else if (!s.server_url) showServer()
                 // A first start left before its end goes on where it was (no profile paired yet).

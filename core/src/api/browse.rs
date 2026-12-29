@@ -205,8 +205,11 @@ pub(super) fn route(mut req: Request, app: &Shared, roots: &[PathBuf], method: &
                 v["min_age"] = json!(crate::kids::min_age(&parsed));
                 v["criteria"] = json!(codes);
                 v["themes"] = json!(themes.join(", "));
-                if let Some(r) = v["cover_local"].as_str().and_then(cover_ratio) {
-                    v["cover_ar"] = json!(r);
+                // Its cover's proportions come with its row (`cover_ar`): a listing never opens the
+                // covers' files. Its description is on its page (GET games/<id>), not sent here:
+                // most of the answer's weight, for every game at each refresh.
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("summary");
                 }
             }
             // A child profile: only the games its age allows (kids.rs).

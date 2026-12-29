@@ -98,6 +98,25 @@ Item {
     readonly property int allIndex: rowGames.length          // the "See all" tile
     readonly property var curGame: rowIndex < rowGames.length ? rowGames[rowIndex] : null
     readonly property var curTile: layout.tiles[current] || null
+    // The grid's lines: the first cover of each and where it ends; and how many covers the
+    // fullest stretch of `height` holds, so that many places are enough wherever it is scrolled.
+    readonly property var noTile: ({ idx: -1, x: 0, y: -100000, cx: 0, w: 0, h: 0, row: -1, group: 0, sub: "", caption: false })
+    function rowStarts(tiles) {
+        const out = []
+        for (let i = 0; i < tiles.length; i++) {
+            const t = tiles[i], last = out[out.length - 1]
+            if (!last || last.row !== t.row) out.push({ row: t.row, first: i, top: t.y, bottom: t.y + t.h + 52 })
+        }
+        return out
+    }
+    function placesFor(starts, height, count) {
+        let most = 0
+        for (let a = 0, b = 0; a < starts.length; a++) {
+            while (b < starts.length && starts[b].top <= starts[a].bottom + height) b++
+            most = Math.max(most, (b < starts.length ? starts[b].first : count) - starts[a].first)
+        }
+        return Math.min(most, count)
+    }
     readonly property var folderGame: curTile ? rows[curTile.idx] || null : null
 
     // The folder's room (Main lays its grid out to it).
@@ -499,7 +518,6 @@ Item {
                 function onLayoutChanged() { viewport.targetY = 0; viewport.follow() }
             }
             Item {
-                id: track
                 readonly property real rest: root.gridPad + viewport.above
                 x: root.gridPad + viewport.side
                 y: viewport.targetY + rest
@@ -529,16 +547,33 @@ Item {
                         }
                     }
                 }
+                // Only the covers on screen or close to it exist: as many places as the fullest view
+                // needs, each taking the cover that comes in when its own goes out. (One item a game
+                // froze the interface on a console of ten thousand.)
+                id: track
+                readonly property var starts: root.layout.vertical ? root.rowStarts(root.layout.tiles) : []
+                readonly property real above: 340
+                // The first line in view, from where the track is now (its move included).
+                readonly property int firstRow: {
+                    const s = starts, top = -y - above
+                    let lo = 0, hi = s.length - 1
+                    while (lo < hi) { const m = (lo + hi) >> 1; if (s[m].bottom < top) lo = m + 1; else hi = m }
+                    return lo
+                }
+                readonly property int first: starts.length ? starts[firstRow].first : 0
+                readonly property int places: root.placesFor(starts, viewport.height + 2 * above, root.layout.tiles.length)
                 Repeater {
-                    model: root.layout.tiles
+                    model: track.places
                     Tile {
-                        required property var modelData
+                        id: place
                         required property int index
-                        t: modelData
+                        // The cover of this place: the one of [first, first + places) that falls on it.
+                        readonly property int nth: track.first + ((index - track.first) % track.places + track.places) % track.places
+                        t: root.layout.tiles[nth] || root.noTile
                         // Without group titles the grid starts at the top.
                         shift: root.layout.groups.length > 1 ? 0 : -66
-                        g: root.rows[modelData.idx] || null
-                        cur: index === root.current && root.folderOpen
+                        g: t === root.noTile ? null : root.rows[t.idx] || null
+                        cur: nth === root.current && root.folderOpen
                     }
                 }
             }
